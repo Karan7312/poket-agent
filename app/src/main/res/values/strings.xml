@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">PocketAgent</string>
+    <string name="accessibility_service_label">PocketAgent Screen Control</string>
+    <string name="accessibility_service_description">Lets PocketAgent read on-screen buttons and perform taps, typing, and scrolling only when you give a voice or text command.</string>
+    <string name="notification_channel_name">PocketAgent Floating Assistant</string>
+    <string name="notification_channel_description">Keeps the floating voice orb ready over other apps.</string>
+</resources>
