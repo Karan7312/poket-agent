@@ -48,6 +48,8 @@ class FloatingAssistantService : Service() {
     private var orbParams: WindowManager.LayoutParams? = null
     private var statusBadge: TextView? = null
     private var actionButton: TextView? = null
+    private var approveButton: TextView? = null
+    private var cancelButton: TextView? = null
     private var guideOverlay: GuideBoxView? = null
     private var guideAdded = false
 
@@ -72,7 +74,12 @@ class FloatingAssistantService : Service() {
 
         serviceScope.launch {
             AgentState.state.collectLatest { ui ->
-                updateOrbAppearance(ui.isListening, ui.isBusy, ui.statusText)
+                updateOrbAppearance(
+                    listening = ui.isListening,
+                    busy = ui.isBusy,
+                    status = ui.statusText,
+                    pendingDescription = ui.pendingConfirmation?.description
+                )
                 updateGuideBox(ui.guideRect, ui.guideLabel)
             }
         }
@@ -135,8 +142,45 @@ class FloatingAssistantService : Service() {
             isSingleLine = true
         }
 
+        val okBtn = TextView(this).apply {
+            text = "OK"
+            textSize = 11f
+            setTextColor(Color.parseColor("#052E16"))
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(18).toFloat()
+                setColor(Color.parseColor("#22C55E"))
+            }
+            setOnClickListener { app.orchestrator.respondToConfirmation(true) }
+        }
+
+        val noBtn = TextView(this).apply {
+            text = "NO"
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(18).toFloat()
+                setColor(Color.parseColor("#EF4444"))
+            }
+            setOnClickListener { app.orchestrator.respondToConfirmation(false) }
+        }
+
+        val spacer1 = View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) }
+        val spacer2 = View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) }
+
         container.addView(btn)
         container.addView(label)
+        container.addView(spacer1)
+        container.addView(okBtn)
+        container.addView(spacer2)
+        container.addView(noBtn)
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -200,6 +244,8 @@ class FloatingAssistantService : Service() {
         orbParams = params
         actionButton = btn
         statusBadge = label
+        approveButton = okBtn
+        cancelButton = noBtn
         runCatching { windowManager.addView(container, params) }
     }
 
@@ -222,9 +268,29 @@ class FloatingAssistantService : Service() {
         }
     }
 
-    private fun updateOrbAppearance(listening: Boolean, busy: Boolean, status: String) {
+    private fun updateOrbAppearance(
+        listening: Boolean,
+        busy: Boolean,
+        status: String,
+        pendingDescription: String?
+    ) {
         val btn = actionButton ?: return
         val label = statusBadge ?: return
+        val okBtn = approveButton
+        val noBtn = cancelButton
+
+        if (pendingDescription != null) {
+            btn.text = "ASK"
+            btn.setTextColor(Color.parseColor("#0B1120"))
+            (btn.background as? GradientDrawable)?.setColor(Color.parseColor("#F59E0B"))
+            label.text = pendingDescription.take(22)
+            okBtn?.visibility = View.VISIBLE
+            noBtn?.visibility = View.VISIBLE
+            return
+        }
+
+        okBtn?.visibility = View.GONE
+        noBtn?.visibility = View.GONE
         when {
             busy -> {
                 btn.text = "STOP"

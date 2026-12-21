@@ -188,67 +188,92 @@ class GeminiClient : LlmProvider {
         }
     }
 
+    private val fallbackOrder = listOf(
+        "gemini-helium",
+        "gemini-3.6-flash",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite"
+    )
+
     private suspend fun executeWithFreeTierRetry(
         apiKey: String,
         modelId: String,
         jsonBody: String
     ): Result<String> {
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent"
-        var lastError: String = "Request failed."
+        val candidates = (listOf(modelId) + fallbackOrder)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
 
-        for (attempt in 0..1) {
-            val request = Request.Builder()
-                .url(url)
-                .addHeader("Content-Type", "application/json")
-                .addHeader("x-goog-api-key", apiKey)
-                .post(jsonBody.toRequestBody(jsonMedia))
-                .build()
+        var lastError = "Request failed."
 
-            try {
-                client.newCall(request).execute().use { response ->
-                    val raw = response.body?.string().orEmpty()
-                    if (response.isSuccessful) {
-                        val root = JSONObject(raw)
-                        val text = root
-                            .optJSONArray("candidates")
-                            ?.optJSONObject(0)
-                            ?.optJSONObject("content")
-                            ?.optJSONArray("parts")
-                            ?.optJSONObject(0)
-                            ?.optString("text")
-                            .orEmpty()
-                        return if (text.isNotBlank()) {
-                            Result.success(text)
-                        } else {
-                            Result.failure(IllegalStateException("Gemini returned an empty response."))
-                        }
-                    }
+        for ((idx, activeModel) in candidates.withIndex()) {
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/$activeModel:generateContent"
+            val maxAttempts = if (idx == 0) 2 else 1
 
-                    val apiMessage = runCatching {
-                        JSONObject(raw).optJSONObject("error")?.optString("message").orEmpty()
-                    }.getOrDefault("")
+            for (attempt in 0 until maxAttempts) {
+                val request = Request.Builder()
+                    .url(url)
+                    .addHeader("Content-Type", "application/json")
+                    .addHeader("x-goog-api-key", apiKey)
+                    .post(jsonBody.toRequestBody(jsonMedia))
+                    .build()
 
-                    lastError = when (response.code) {
-                        400 -> "Bad request (check API key or model name). $apiMessage".trim()
-                        401, 403 -> "Invalid or unauthorized Gemini API key. $apiMessage".trim()
-                        404 -> "Model '$modelId' not found on this API version. Try another preset."
-                        429 -> {
-                            if (attempt == 0) {
-                                delay(2600L)
-                                return@use
+                try {
+                    client.newCall(request).execute().use { response ->
+                        val raw = response.body?.string().orEmpty()
+                        if (response.isSuccessful) {
+                            val root = JSONObject(raw)
+                            val text = root
+                                .optJSONArray("candidates")
+                                ?.optJSONObject(0)
+                                ?.optJSONObject("content")
+                                ?.optJSONArray("parts")
+                                ?.optJSONObject(0)
+                                ?.optString("text")
+                                .orEmpty()
+                            return if (text.isNotBlank()) {
+                                Result.success(text)
+                            } else {
+                                Result.failure(IllegalStateException("Gemini returned an empty response."))
                             }
-                            "Gemini free-tier rate limit reached. Wait a few seconds and retry."
                         }
-                        else -> "Gemini HTTP ${response.code}: ${apiMessage.ifBlank { raw.take(140) }}"
+
+                        val apiMessage = runCatching {
+                            JSONObject(raw).optJSONObject("error")?.optString("message").orEmpty()
+                        }.getOrDefault("")
+
+                        when (response.code) {
+                            400 -> return Result.failure(
+                                IllegalStateException("Bad request (check API key or model name). $apiMessage".trim())
+                            )
+                            401, 403 -> return Result.failure(
+                                IllegalStateException("Invalid or unauthorized Gemini API key. $apiMessage".trim())
+                            )
+                            404 -> {
+                                lastError = "Model '$activeModel' not found."
+                                break
+                            }
+                            429, 502, 503, 504 -> {
+                                lastError = if (response.code == 429) {
+                                    "Gemini free-tier rate limit reached. Wait a few seconds and retry."
+                                } else {
+                                    "Gemini HTTP ${response.code}: $activeModel is temporarily overloaded."
+                                }
+                                if (attempt + 1 < maxAttempts) {
+                                    delay(if (response.code == 429) 2400L else 1200L)
+                                }
+                            }
+                            else -> return Result.failure(
+                                IllegalStateException("Gemini HTTP ${response.code}: ${apiMessage.ifBlank { raw.take(140) }}")
+                            )
+                        }
                     }
-                    if (response.code != 429) {
-                        return Result.failure(IllegalStateException(lastError))
-                    }
+                } catch (e: Exception) {
+                    return Result.failure(
+                        IllegalStateException("Network error: ${e.message ?: e::class.simpleName}")
+                    )
                 }
-            } catch (e: Exception) {
-                return Result.failure(
-                    IllegalStateException("Network error: ${e.message ?: e::class.simpleName}")
-                )
             }
         }
         return Result.failure(IllegalStateException(lastError))

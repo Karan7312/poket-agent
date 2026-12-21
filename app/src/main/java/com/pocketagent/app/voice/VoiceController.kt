@@ -39,6 +39,8 @@ class VoiceController(private val context: Context) : TextToSpeech.OnInitListene
         mainHandler.post { tts?.stop() }
     }
 
+    private var sessionToken = 0L
+
     fun startListening(
         onFinalResult: (String) -> Unit,
         onErrorMessage: (String) -> Unit
@@ -49,75 +51,99 @@ class VoiceController(private val context: Context) : TextToSpeech.OnInitListene
                 return@post
             }
             stopSpeaking()
+            val myToken = ++sessionToken
+            val hadPrevious = recognizer != null
             destroyRecognizer()
 
-            val sr = SpeechRecognizer.createSpeechRecognizer(context)
-            recognizer = sr
-            sr.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    AgentState.update {
-                        it.copy(isListening = true, partialTranscript = "", statusText = "Listening...")
+            val startAction = Runnable {
+                if (myToken != sessionToken) return@Runnable
+                val sr = SpeechRecognizer.createSpeechRecognizer(context)
+                recognizer = sr
+                sr.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        if (myToken != sessionToken) return
+                        AgentState.update {
+                            it.copy(isListening = true, partialTranscript = "", statusText = "Listening...")
+                        }
                     }
+
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+
+                    override fun onEndOfSpeech() {
+                        if (myToken != sessionToken) return
+                        AgentState.update { it.copy(statusText = "Processing voice...") }
+                    }
+
+                    override fun onError(error: Int) {
+                        if (myToken != sessionToken) return
+                        AgentState.update { it.copy(isListening = false, statusText = "Idle") }
+                        if (error == SpeechRecognizer.ERROR_CLIENT) {
+                            onErrorMessage("Voice service reset — tap mic once more.")
+                            return
+                        }
+                        val msg = when (error) {
+                            SpeechRecognizer.ERROR_AUDIO -> "Microphone audio error."
+                            SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that. Try again."
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech heard."
+                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Voice service busy — wait a moment."
+                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is missing."
+                            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                                "Network error during voice recognition."
+                            else -> "Voice error ($error)."
+                        }
+                        onErrorMessage(msg)
+                    }
+
+                    override fun onResults(results: Bundle?) {
+                        if (myToken != sessionToken) return
+                        val spoken = results
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                            ?.trim()
+                            .orEmpty()
+                        AgentState.update {
+                            it.copy(isListening = false, partialTranscript = spoken, statusText = "Idle")
+                        }
+                        if (spoken.isNotEmpty()) {
+                            onFinalResult(spoken)
+                        } else {
+                            onErrorMessage("Didn't catch that. Try again.")
+                        }
+                    }
+
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        if (myToken != sessionToken) return
+                        val text = partialResults
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                            .orEmpty()
+                        if (text.isNotBlank()) {
+                            AgentState.update { it.copy(partialTranscript = text) }
+                        }
+                    }
+
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 }
-
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
-                override fun onBufferReceived(buffer: ByteArray?) {}
-
-                override fun onEndOfSpeech() {
-                    AgentState.update { it.copy(statusText = "Processing voice...") }
-                }
-
-                override fun onError(error: Int) {
+                runCatching { sr.startListening(intent) }.onFailure {
                     AgentState.update { it.copy(isListening = false, statusText = "Idle") }
-                    val msg = when (error) {
-                        SpeechRecognizer.ERROR_AUDIO -> "Microphone audio error."
-                        SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that. Try again."
-                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech heard."
-                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is missing."
-                        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-                            "Network error during voice recognition."
-                        else -> "Voice error ($error)."
-                    }
-                    onErrorMessage(msg)
+                    onErrorMessage("Could not start microphone. Try again.")
                 }
-
-                override fun onResults(results: Bundle?) {
-                    val spoken = results
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()
-                        ?.trim()
-                        .orEmpty()
-                    AgentState.update {
-                        it.copy(isListening = false, partialTranscript = spoken, statusText = "Idle")
-                    }
-                    if (spoken.isNotEmpty()) {
-                        onFinalResult(spoken)
-                    } else {
-                        onErrorMessage("Didn't catch that. Try again.")
-                    }
-                }
-
-                override fun onPartialResults(partialResults: Bundle?) {
-                    val text = partialResults
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()
-                        .orEmpty()
-                    if (text.isNotBlank()) {
-                        AgentState.update { it.copy(partialTranscript = text) }
-                    }
-                }
-
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
-
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             }
-            sr.startListening(intent)
+
+            if (hadPrevious) {
+                mainHandler.postDelayed(startAction, 180L)
+            } else {
+                startAction.run()
+            }
         }
     }
 
