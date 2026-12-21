@@ -69,14 +69,34 @@ data class ScreenSnapshot(
     val elements: List<UiElement>,
     val screenshotJpegBase64: String? = null
 ) {
-    fun toCompactPromptText(maxElements: Int = 90): String {
+    fun signature(): String {
+        val sample = elements.take(18).joinToString("|") { "${it.id}:${it.text.take(16)}" }
+        return "$packageName#${elements.size}#$sample".hashCode().toString()
+    }
+
+    fun toCompactPromptText(maxElements: Int = 75): String {
         val header = "app=$packageName screen=${width}x${height} elements=${elements.size}"
-        val body = elements
+        val seen = HashSet<String>()
+        val deduped = elements.filter { el ->
+            val key = "${el.role}|${el.text}|${el.contentDesc}|${el.clickable}|${el.editable}"
+            if (el.text.isBlank() && el.contentDesc.isBlank() && !el.editable && !el.scrollable) {
+                false
+            } else {
+                seen.add(key)
+            }
+        }
+        val body = deduped
             .take(maxElements)
             .joinToString("\n") { it.summaryLine() }
         return if (body.isBlank()) "$header\n(no accessible elements found)" else "$header\n$body"
     }
 }
+
+data class InstalledAppInfo(
+    val packageName: String,
+    val label: String,
+    val systemBlocked: Boolean
+)
 
 data class AgentDecision(
     val action: String,

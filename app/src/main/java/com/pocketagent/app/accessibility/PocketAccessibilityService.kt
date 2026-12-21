@@ -20,6 +20,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import com.pocketagent.app.agent.AgentState
 import com.pocketagent.app.data.ScreenSnapshot
 import com.pocketagent.app.data.UiElement
+import com.pocketagent.app.security.SecurityPolicy
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.ByteArrayOutputStream
 import kotlin.coroutines.resume
@@ -35,8 +36,7 @@ class PocketAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Screen snapshots are pulled on demand during an active agent task
-        // to save battery and avoid unnecessary work.
+        // On-demand capture only — saves battery and prevents background screen reading.
     }
 
     override fun onInterrupt() {
@@ -59,17 +59,33 @@ class PocketAccessibilityService : AccessibilityService() {
         cachedNodes.clear()
     }
 
-    suspend fun captureSnapshot(includeScreenshot: Boolean): ScreenSnapshot? {
+    suspend fun captureSnapshot(
+        includeScreenshot: Boolean,
+        userBlockedPackages: Set<String>
+    ): ScreenSnapshot? {
         val root = rootInActiveWindow ?: return null
         val size = currentScreenSize()
         val pkg = root.packageName?.toString().orEmpty()
 
         clearCachedNodes()
-        val elements = mutableListOf<UiElement>()
+
+        // Hard stop BEFORE walking UI tree or taking any screenshot on protected/blocked apps.
+        if (SecurityPolicy.isPackageBlocked(pkg, userBlockedPackages)) {
+            runCatching { root.recycle() }
+            return ScreenSnapshot(
+                packageName = pkg,
+                width = size.first,
+                height = size.second,
+                elements = emptyList(),
+                screenshotJpegBase64 = null
+            )
+        }
+
+        val rawElements = mutableListOf<UiElement>()
         var nextId = 0
 
         fun walk(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > 22 || nextId >= 140) return
+            if (node == null || depth > 18 || nextId >= 95) return
             if (!node.isVisibleToUser) return
 
             val rect = Rect()
@@ -81,11 +97,12 @@ class PocketAccessibilityService : AccessibilityService() {
             val text = node.text?.toString()?.trim().orEmpty()
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
             val viewId = node.viewIdResourceName?.trim().orEmpty()
+            val isPassword = node.isPassword
             val interesting = validBounds && (
                 node.isClickable ||
                     node.isEditable ||
                     node.isScrollable ||
-                    node.isPassword ||
+                    isPassword ||
                     text.isNotEmpty() ||
                     desc.isNotEmpty()
                 )
@@ -94,18 +111,18 @@ class PocketAccessibilityService : AccessibilityService() {
                 val id = nextId++
                 cachedNodes[id] = AccessibilityNodeInfo.obtain(node)
                 val shortClass = node.className?.toString()?.substringAfterLast(".") ?: "View"
-                elements.add(
+                rawElements.add(
                     UiElement(
                         id = id,
-                        text = text,
-                        contentDesc = desc,
+                        text = if (isPassword) "[REDACTED_PASSWORD]" else text,
+                        contentDesc = if (isPassword) "[REDACTED_PASSWORD]" else desc,
                         viewId = viewId,
                         role = shortClass,
                         bounds = Rect(rect),
                         clickable = node.isClickable,
                         editable = node.isEditable,
                         scrollable = node.isScrollable,
-                        password = node.isPassword
+                        password = isPassword
                     )
                 )
             }
@@ -121,19 +138,24 @@ class PocketAccessibilityService : AccessibilityService() {
         walk(root, 0)
         runCatching { root.recycle() }
 
-        val shotBase64 = if (includeScreenshot && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val sanitized = SecurityPolicy.sanitizeElementsForCloud(rawElements)
+        val rawSnap = ScreenSnapshot(
+            packageName = pkg,
+            width = size.first,
+            height = size.second,
+            elements = sanitized,
+            screenshotJpegBase64 = null
+        )
+
+        // Never capture or upload screenshots on credential/PIN/password/OTP screens.
+        val sensitiveReason = SecurityPolicy.isSensitiveCredentialScreen(rawSnap)
+        val shotBase64 = if (includeScreenshot && sensitiveReason == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             takeCompressedScreenshotBase64()
         } else {
             null
         }
 
-        return ScreenSnapshot(
-            packageName = pkg,
-            width = size.first,
-            height = size.second,
-            elements = elements,
-            screenshotJpegBase64 = shotBase64
-        )
+        return rawSnap.copy(screenshotJpegBase64 = shotBase64)
     }
 
     fun findElementBounds(id: Int?): Rect? {
@@ -151,6 +173,7 @@ class PocketAccessibilityService : AccessibilityService() {
 
     suspend fun tapById(id: Int): Boolean {
         val node = cachedNodes[id] ?: return false
+        if (node.isPassword) return false
         if (node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
             return true
         }
@@ -173,7 +196,7 @@ class PocketAccessibilityService : AccessibilityService() {
 
     suspend fun tapCoordinates(x: Int, y: Int): Boolean {
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 90L)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 85L)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         return dispatchGestureSuspend(gesture)
     }
@@ -183,6 +206,9 @@ class PocketAccessibilityService : AccessibilityService() {
             id != null -> cachedNodes[id]
             else -> rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         } ?: return false
+
+        // Hard security block: never type into password or PIN fields.
+        if (target.isPassword) return false
 
         target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
@@ -194,7 +220,7 @@ class PocketAccessibilityService : AccessibilityService() {
             return true
         }
 
-        // Clipboard paste fallback for custom text boxes
+        // Clipboard paste fallback for custom editors (cleared quickly isn't possible safely without racing app paste).
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("PocketAgent", value))
         return target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
@@ -214,7 +240,7 @@ class PocketAccessibilityService : AccessibilityService() {
             moveTo(sx, sy)
             lineTo(ex, ey)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 320L)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 300L)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         return dispatchGestureSuspend(gesture)
     }
@@ -230,9 +256,13 @@ class PocketAccessibilityService : AccessibilityService() {
         return performGlobalAction(code)
     }
 
-    fun launchAppByName(requested: String): Boolean {
+    fun launchAppByName(requested: String, userBlockedPackages: Set<String>): Boolean {
         val query = requested.trim().lowercase()
         if (query.isEmpty()) return false
+        if (SecurityPolicy.isAppLaunchBlocked(query, userBlockedPackages = userBlockedPackages)) {
+            return false
+        }
+
         val pm = packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val matches = pm.queryIntentActivities(intent, 0)
@@ -245,7 +275,13 @@ class PocketAccessibilityService : AccessibilityService() {
                 it.activityInfo.packageName.lowercase().contains(query)
         } ?: return false
 
-        val launch = pm.getLaunchIntentForPackage(partial.activityInfo.packageName) ?: return false
+        val pkg = partial.activityInfo.packageName
+        val label = partial.loadLabel(pm).toString()
+        if (SecurityPolicy.isAppLaunchBlocked(query, pkg, label, userBlockedPackages)) {
+            return false
+        }
+
+        val launch = pm.getLaunchIntentForPackage(pkg) ?: return false
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         startActivity(launch)
         return true

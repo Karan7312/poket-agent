@@ -37,6 +37,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -69,19 +70,23 @@ import androidx.compose.ui.unit.sp
 import com.pocketagent.app.agent.AgentUiState
 import com.pocketagent.app.data.AgentMode
 import com.pocketagent.app.data.GeminiPresets
+import com.pocketagent.app.data.InstalledAppInfo
 import com.pocketagent.app.data.LogEntry
 import com.pocketagent.app.data.LogKind
 import com.pocketagent.app.data.PendingConfirmation
 import com.pocketagent.app.data.SettingsSnapshot
+import com.pocketagent.app.security.SecurityPolicy
 import kotlinx.coroutines.launch
 
 @Composable
 fun MainScreen(
     settings: SettingsSnapshot,
     agentUi: AgentUiState,
+    installedApps: List<InstalledAppInfo>,
     hasMic: Boolean,
     hasOverlay: Boolean,
     hasAccessibility: Boolean,
+    deviceSecure: Boolean,
     onRequestMic: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
@@ -147,6 +152,8 @@ fun MainScreen(
                 )
                 1 -> SettingsTab(
                     settings = settings,
+                    installedApps = installedApps,
+                    deviceSecure = deviceSecure,
                     onUpdateSettings = onUpdateSettings,
                     onTestApiKey = onTestApiKey
                 )
@@ -501,6 +508,8 @@ private fun LogRow(entry: LogEntry) {
 @Composable
 private fun SettingsTab(
     settings: SettingsSnapshot,
+    installedApps: List<InstalledAppInfo>,
+    deviceSecure: Boolean,
     onUpdateSettings: ((SettingsSnapshot) -> SettingsSnapshot) -> Unit,
     onTestApiKey: suspend (String, String) -> Result<String>
 ) {
@@ -509,6 +518,8 @@ private fun SettingsTab(
     var testResult by remember { mutableStateOf<String?>(null) }
     var testing by remember { mutableStateOf(false) }
     var customModel by remember(settings.modelId) { mutableStateOf(settings.modelId) }
+    var appSearch by remember { mutableStateOf("") }
+    var showBlockedList by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -648,6 +659,116 @@ private fun SettingsTab(
         }
 
         Card(
+            colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+            border = BorderStroke(1.dp, StatusGreen.copy(alpha = 0.45f)),
+            shape = RoundedCornerShape(16.dp)
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Security Shield (Active)", color = StatusGreen, fontWeight = FontWeight.Bold)
+                Text(
+                    "• API key encrypted via Android Keystore (AES-256-GCM)\n" +
+                        "• HTTPS-only network policy (cleartext HTTP blocked)\n" +
+                        "• Anti-prompt-injection tags around screen data\n" +
+                        "• Auto-redacts OTP, PIN, CVV, Card, Aadhaar & PAN\n" +
+                        "• Loop guard stops repeated stuck taps automatically",
+                    color = TextPrimary,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                ToggleRow(
+                    title = "App Lock (PIN / Fingerprint)",
+                    subtitle = if (deviceSecure) {
+                        "Require phone unlock to open PocketAgent"
+                    } else {
+                        "Set a phone screen lock first to enable App Lock"
+                    },
+                    checked = settings.appLockEnabled && deviceSecure,
+                    onChange = { v ->
+                        if (deviceSecure) {
+                            onUpdateSettings { it.copy(appLockEnabled = v) }
+                        }
+                    }
+                )
+            }
+        }
+
+        Card(colors = CardDefaults.cardColors(containerColor = SurfaceCard), shape = RoundedCornerShape(16.dp)) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Protected & Blocked Apps", fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                SecurityPolicy.protectedCategorySummary.forEach { line ->
+                    Text("• $line", color = TextMuted, style = MaterialTheme.typography.bodySmall)
+                }
+                Spacer(Modifier.height(4.dp))
+                OutlinedButton(
+                    onClick = { showBlockedList = !showBlockedList },
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(
+                        if (showBlockedList) {
+                            "Hide App Blocklist"
+                        } else {
+                            "Manage Blocked Personal Apps (${settings.userBlockedPackages.size} custom)"
+                        }
+                    )
+                }
+                if (showBlockedList) {
+                    OutlinedTextField(
+                        value = appSearch,
+                        onValueChange = { appSearch = it },
+                        label = { Text("Search installed apps...") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    val filtered = installedApps.filter {
+                        appSearch.isBlank() ||
+                            it.label.contains(appSearch, ignoreCase = true) ||
+                            it.packageName.contains(appSearch, ignoreCase = true)
+                    }.take(30)
+                    filtered.forEach { appInfo ->
+                        val isChecked = appInfo.systemBlocked ||
+                            settings.userBlockedPackages.contains(appInfo.packageName)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !appInfo.systemBlocked) {
+                                    onUpdateSettings { s ->
+                                        val next = s.userBlockedPackages.toMutableSet()
+                                        if (!next.add(appInfo.packageName)) {
+                                            next.remove(appInfo.packageName)
+                                        }
+                                        s.copy(userBlockedPackages = next)
+                                    }
+                                }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = isChecked,
+                                enabled = !appInfo.systemBlocked,
+                                onCheckedChange = { checked ->
+                                    if (!appInfo.systemBlocked) {
+                                        onUpdateSettings { s ->
+                                            val next = s.userBlockedPackages.toMutableSet()
+                                            if (checked) next.add(appInfo.packageName) else next.remove(appInfo.packageName)
+                                            s.copy(userBlockedPackages = next)
+                                        }
+                                    }
+                                }
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(appInfo.label, color = TextPrimary, style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    if (appInfo.systemBlocked) "Locked by system policy" else appInfo.packageName,
+                                    color = if (appInfo.systemBlocked) StatusGreen else TextMuted,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Card(
             colors = CardDefaults.cardColors(containerColor = Color(0xFF172033)),
             border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.4f)),
             shape = RoundedCornerShape(16.dp)
@@ -656,7 +777,7 @@ private fun SettingsTab(
                 Text("Free Tier Privacy Note", color = AccentCyan, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "On Google's free Gemini tier, prompts and screenshots sent to the API may be used by Google to improve models. Avoid running Drive mode on banking, OTP, or password screens.",
+                    "On Google's free Gemini tier, non-blocked UI labels and optional screenshots may be used by Google to improve models. Payment, ATM, banking, and password screens are strictly blocked.",
                     color = TextMuted,
                     style = MaterialTheme.typography.bodySmall
                 )

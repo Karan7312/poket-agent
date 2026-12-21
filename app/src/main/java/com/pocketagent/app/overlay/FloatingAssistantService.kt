@@ -225,7 +225,17 @@ class FloatingAssistantService : Service() {
                 }
                 MotionEvent.ACTION_UP -> {
                     val heldMs = event.eventTime - downTime
-                    if (!dragged) {
+                    if (dragged) {
+                        // Snap smoothly to nearest horizontal screen edge so the orb stays out of the way.
+                        val screenWidth = resources.displayMetrics.widthPixels
+                        val mid = params.x + (container.width / 2)
+                        params.x = if (mid < screenWidth / 2) {
+                            dp(10)
+                        } else {
+                            (screenWidth - container.width - dp(10)).coerceAtLeast(dp(10))
+                        }
+                        runCatching { windowManager.updateViewLayout(container, params) }
+                    } else {
                         if (heldMs >= 650L) {
                             app.orchestrator.stop()
                             app.voice.stopListening()

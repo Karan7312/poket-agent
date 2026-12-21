@@ -9,6 +9,7 @@ import com.pocketagent.app.data.AppSettings
 import com.pocketagent.app.data.LogKind
 import com.pocketagent.app.data.PendingConfirmation
 import com.pocketagent.app.data.ScreenSnapshot
+import com.pocketagent.app.security.SecurityPolicy
 import com.pocketagent.app.voice.VoiceController
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -27,20 +28,6 @@ class AgentOrchestrator(
     private var activeJob: Job? = null
     private var confirmDeferred: CompletableDeferred<Boolean>? = null
 
-    private val sensitiveWords = listOf(
-        "send", "pay", "buy", "purchase", "order", "checkout",
-        "delete", "remove", "uninstall", "transfer", "confirm payment",
-        "place order", "submit", "post"
-    )
-
-    private val protectedPackages = listOf(
-        "com.google.android.apps.nbu.paisa",
-        "com.phonepe.app",
-        "net.one97.paytm",
-        "in.org.npci.upiapp",
-        "com.paypal.android.p2pmobile"
-    )
-
     fun runGoal(rawGoal: String) {
         val goal = rawGoal.trim()
         if (goal.isEmpty()) return
@@ -48,6 +35,14 @@ class AgentOrchestrator(
         stop()
         val cfg = settings.state.value
         AgentState.addLog(LogKind.USER, goal, "Mode: ${cfg.mode.label}")
+
+        // Pre-flight guard: block explicit commands targeting payment/bank/ATM/password apps immediately.
+        if (isGoalTargetingProtectedApp(goal)) {
+            val msg = "Blocked for your security: PocketAgent cannot access payment, banking, ATM, or password apps."
+            AgentState.addLog(LogKind.CONFIRM, "Security block", msg)
+            maybeSpeak(cfg.speakReplies, msg)
+            return
+        }
 
         activeJob = scope.launch {
             AgentState.update {
@@ -62,19 +57,35 @@ class AgentOrchestrator(
             AgentState.clearGuide()
 
             val history = mutableListOf<String>()
+            val seenStepActions = HashMap<String, Int>()
             val maxSteps = if (cfg.mode == AgentMode.DRY_RUN) 1 else cfg.maxSteps
 
             try {
                 for (step in 1..maxSteps) {
                     AgentState.update { it.copy(activeStep = step, statusText = "Step $step/$maxSteps: reading screen") }
                     val service = PocketAccessibilityService.instance
-                    val snapshot = service?.captureSnapshot(includeScreenshot = cfg.sendScreenshot)
+                    val snapshot = service?.captureSnapshot(
+                        includeScreenshot = cfg.sendScreenshot,
+                        userBlockedPackages = cfg.userBlockedPackages
+                    )
 
-                    if (snapshot != null && isProtectedApp(snapshot.packageName) && cfg.mode == AgentMode.DRIVE) {
-                        val msg = "Paused on a protected payment app for your safety."
+                    // Block ALL modes (Dry-Run, Guide, Drive) on protected or user-blocked apps so no data leaves the phone.
+                    if (snapshot != null && SecurityPolicy.isPackageBlocked(snapshot.packageName, cfg.userBlockedPackages)) {
+                        val msg = "Security stop: this app is protected and cannot be read or controlled."
                         AgentState.addLog(LogKind.CONFIRM, msg, snapshot.packageName)
                         maybeSpeak(cfg.speakReplies, msg)
                         return@launch
+                    }
+
+                    // Block ALL modes on credential/PIN/password/OTP screens.
+                    if (snapshot != null) {
+                        val sensitiveReason = SecurityPolicy.isSensitiveCredentialScreen(snapshot)
+                        if (sensitiveReason != null) {
+                            val msg = "Security stop: $sensitiveReason."
+                            AgentState.addLog(LogKind.CONFIRM, msg, "No screen data was sent to Gemini.")
+                            maybeSpeak(cfg.speakReplies, "Paused for your security on a password or PIN screen.")
+                            return@launch
+                        }
                     }
 
                     AgentState.update { it.copy(statusText = "Step $step/$maxSteps: asking Gemini") }
@@ -91,6 +102,27 @@ class AgentOrchestrator(
                     val decision = result.getOrElse { err ->
                         val msg = err.message ?: "Gemini request failed."
                         AgentState.addLog(LogKind.ERROR, "AI error", msg)
+                        maybeSpeak(cfg.speakReplies, msg)
+                        return@launch
+                    }
+
+                    // Hard code-level check: block open_app on financial/ATM/password/user-blocked apps.
+                    if (decision.action == "open_app" &&
+                        SecurityPolicy.isAppLaunchBlocked(
+                            decision.appName,
+                            userBlockedPackages = cfg.userBlockedPackages
+                        )
+                    ) {
+                        val msg = "Blocked opening \"${decision.appName}\" for your security."
+                        AgentState.addLog(LogKind.CONFIRM, "Security block", msg)
+                        maybeSpeak(cfg.speakReplies, msg)
+                        return@launch
+                    }
+
+                    // Hard code-level check: never type into password/PIN fields.
+                    if (decision.action == "type" && service?.isPasswordElement(decision.targetId) == true) {
+                        val msg = "Blocked typing into a password or PIN field."
+                        AgentState.addLog(LogKind.CONFIRM, "Security block", msg)
                         maybeSpeak(cfg.speakReplies, msg)
                         return@launch
                     }
@@ -114,14 +146,26 @@ class AgentOrchestrator(
                         }
                     }
 
+                    // Smart loop detection: stop if repeating the same action on the same screen.
+                    if (snapshot != null && cfg.mode == AgentMode.DRIVE) {
+                        val key = "${snapshot.signature()}::${decision.action}::${decision.targetId}::${decision.text}"
+                        val hits = (seenStepActions[key] ?: 0) + 1
+                        seenStepActions[key] = hits
+                        if (hits >= 3) {
+                            val msg = "Stopped because the screen wasn't changing (loop protection)."
+                            AgentState.addLog(LogKind.SYSTEM, msg, actionDesc)
+                            maybeSpeak(cfg.speakReplies, msg)
+                            return@launch
+                        }
+                    }
+
                     if (cfg.mode == AgentMode.DRY_RUN) {
                         AgentState.addLog(
                             LogKind.PLAN,
                             "Would do: $actionDesc",
                             decision.reason.ifBlank { "Dry-run prevented any touch." }
                         )
-                        val speakMsg = decision.speak.ifBlank { "In dry-run, I would $actionDesc." }
-                        maybeSpeak(cfg.speakReplies, speakMsg)
+                        maybeSpeak(cfg.speakReplies, decision.speak.ifBlank { "In dry-run, I would $actionDesc." })
                         return@launch
                     }
 
@@ -136,8 +180,7 @@ class AgentOrchestrator(
                         return@launch
                     }
 
-                    // DRIVE mode safety guardrails
-                    if (cfg.confirmSensitive && needsConfirmation(decision, snapshot, service)) {
+                    if (cfg.confirmSensitive && needsConfirmation(decision, snapshot)) {
                         AgentState.showGuide(targetRect, "Confirm: $actionDesc")
                         AgentState.addLog(LogKind.CONFIRM, "Approval needed", actionDesc)
                         maybeSpeak(cfg.speakReplies, "Should I $actionDesc?")
@@ -163,12 +206,12 @@ class AgentOrchestrator(
                     }
 
                     AgentState.update { it.copy(statusText = actionDesc) }
-                    val ok = executeAction(service, decision)
+                    val ok = executeAction(service, decision, cfg.userBlockedPackages)
                     history.add("Step $step: $actionDesc -> ${if (ok) "ok" else "failed"}")
                     AgentState.addLog(
                         if (ok) LogKind.ACTION else LogKind.ERROR,
                         actionDesc,
-                        if (ok) decision.reason else "Action did not succeed on screen."
+                        if (ok) decision.reason else "Blocked or could not perform action."
                     )
 
                     delay(cfg.stepDelayMs)
@@ -214,6 +257,13 @@ class AgentOrchestrator(
         }
     }
 
+    private fun isGoalTargetingProtectedApp(goal: String): Boolean {
+        val g = goal.lowercase()
+        val triggers = listOf("open ", "launch ", "start ", "pay ", "send money", "check balance", "show password", "saved password")
+        if (triggers.none { g.contains(it) }) return false
+        return SecurityPolicy.isAppLaunchBlocked(g, userBlockedPackages = settings.state.value.userBlockedPackages)
+    }
+
     private suspend fun awaitConfirmation(
         decision: AgentDecision,
         description: String,
@@ -232,24 +282,12 @@ class AgentOrchestrator(
 
     private fun needsConfirmation(
         decision: AgentDecision,
-        snapshot: ScreenSnapshot?,
-        service: PocketAccessibilityService?
+        snapshot: ScreenSnapshot?
     ): Boolean {
-        if (decision.sensitive) return true
-        if (decision.action == "type" && service?.isPasswordElement(decision.targetId) == true) {
-            return true
-        }
         val targetText = snapshot?.elements?.firstOrNull { it.id == decision.targetId }
             ?.let { "${it.text} ${it.contentDesc}" }
-            ?.lowercase()
             .orEmpty()
-        return sensitiveWords.any { word ->
-            targetText == word || targetText.contains(" $word") || targetText.startsWith("$word ")
-        }
-    }
-
-    private fun isProtectedApp(pkg: String): Boolean {
-        return protectedPackages.any { pkg.startsWith(it) }
+        return SecurityPolicy.requiresUserConfirmation(targetText, decision.sensitive)
     }
 
     private fun resolveTargetRect(
@@ -267,7 +305,8 @@ class AgentOrchestrator(
 
     private suspend fun executeAction(
         service: PocketAccessibilityService,
-        decision: AgentDecision
+        decision: AgentDecision,
+        userBlockedPackages: Set<String>
     ): Boolean {
         return when (decision.action) {
             "tap" -> {
@@ -290,7 +329,7 @@ class AgentOrchestrator(
             "type" -> service.typeInto(decision.targetId, decision.text)
             "scroll" -> service.scrollScreen(decision.direction)
             "back", "home", "recents", "notifications" -> service.performNavAction(decision.action)
-            "open_app" -> service.launchAppByName(decision.appName)
+            "open_app" -> service.launchAppByName(decision.appName, userBlockedPackages)
             "wait" -> {
                 delay(1200L)
                 true
